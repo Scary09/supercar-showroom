@@ -1,0 +1,14 @@
+# Normalise line endings for text files.
+* text=auto eol=lf
+
+# The car models are large binary assets, kept in Git LFS.
+public/models/**/*.gltf filter=lfs diff=lfs merge=lfs -text
+public/models/**/*.bin filter=lfs diff=lfs merge=lfs -text
+public/models/**/*.png filter=lfs diff=lfs merge=lfs -text
+public/models/**/*.jpg filter=lfs diff=lfs merge=lfs -text
+public/models/**/*.jpeg filter=lfs diff=lfs merge=lfs -text
+public/models/**/*.webp filter=lfs diff=lfs merge=lfs -text
+
+# README screenshots.
+docs/screenshots/*.jpg binary
+docs/screenshots/*.png binary

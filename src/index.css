@@ -14,3 +14,143 @@ body,
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
+
+/* Slim scrollbar that matches the glass UI and follows the theme colour. */
+.atelier-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--theme-primary, rgba(255, 255, 255, 0.4)) transparent;
+}
+
+.atelier-scroll::-webkit-scrollbar {
+  height: 6px;
+  width: 6px;
+}
+
+.atelier-scroll::-webkit-scrollbar-track {
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 999px;
+  margin: 0 12px;
+}
+
+.atelier-scroll::-webkit-scrollbar-thumb {
+  background: var(--theme-primary, rgba(255, 255, 255, 0.4));
+  border-radius: 999px;
+  opacity: 0.7;
+}
+
+.atelier-scroll::-webkit-scrollbar-thumb:hover {
+  background: #fff;
+}
+
+.atelier-scroll::-webkit-scrollbar-button {
+  display: none;
+}
+
+/* Frosted-glass controls, matching the "← Volumes" button. */
+@layer components {
+  .glass-btn {
+    @apply bg-white/10 hover:bg-white/20 border border-white/15 hover:border-white/30 text-neutral-200 hover:text-white backdrop-blur-md shadow-lg transition-all duration-300;
+  }
+  .glass-btn-active {
+    @apply bg-white/25 border border-white/40 text-white backdrop-blur-md shadow-lg transition-all duration-300;
+  }
+  .glass-panel {
+    @apply bg-white/[0.07] border border-white/15 backdrop-blur-2xl shadow-2xl;
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   UI motion. One easing curve throughout so everything moves alike. The
+   keyframes use the standalone translate/scale properties so they stack on
+   top of Tailwind's transform-based centring instead of replacing it.
+   --------------------------------------------------------------------------- */
+:root {
+  --ease-out-soft: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ui-pop-in {
+  from {
+    opacity: 0;
+    translate: 0 8px;
+    scale: 0.97;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes ui-drop-in {
+  from {
+    opacity: 0;
+    translate: 0 -6px;
+    scale: 0.97;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    scale: 1;
+  }
+}
+
+@keyframes ui-fade-up {
+  from {
+    opacity: 0;
+    translate: 0 10px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
+
+@keyframes ui-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-pop-in {
+  animation: ui-pop-in 320ms var(--ease-out-soft) both;
+  transform-origin: bottom center;
+}
+.animate-drop-in {
+  animation: ui-drop-in 260ms var(--ease-out-soft) both;
+  transform-origin: top right;
+}
+.animate-fade-up {
+  animation: ui-fade-up 520ms var(--ease-out-soft) both;
+}
+.animate-fade-in {
+  animation: ui-fade-in 240ms ease both;
+}
+
+/* Staggered children: give each child --i and it waits its turn. */
+.animate-stagger > * {
+  animation: ui-fade-up 520ms var(--ease-out-soft) both;
+  animation-delay: calc(var(--i, 0) * 60ms);
+}
+
+/* Pressed buttons give a little under the finger. */
+.press {
+  transition-property: color, background-color, border-color, transform, opacity;
+  transition-duration: 240ms;
+  transition-timing-function: var(--ease-out-soft);
+}
+.press:active {
+  transform: scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    animation-delay: 0ms !important;
+    transition-duration: 1ms !important;
+  }
+}
