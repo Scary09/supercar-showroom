@@ -1,35 +1,74 @@
-import React, { useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { Reflector } from 'three/examples/jsm/objects/Reflector.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { inspectAndRigModel, disposeModel } from '../utils/modelRigging.js';
+import { inspectAndRigModel, applyPaintFinish, disposeModel } from '../utils/modelRigging.js';
+import { createStudioEnvironment } from '../utils/studioEnvironment.js';
+import { buildMovableParts } from '../utils/movableParts.js';
+import { buildCarVolume, keepCameraOutside } from '../utils/cameraCollision.js';
+import {
+  BlurredReflectorShader,
+  enableReflectionMipmaps,
+  addFloorLightPool,
+  ContactShadow
+} from '../utils/showroomFloor.js';
+import { createCameraRig, flushOrbitInertia } from '../utils/cameraRig.js';
+import { downloadModel } from '../utils/modelDownload.js';
+import {
+  CAMERA_PRESETS,
+  carConfig,
+  viewFovFor,
+  viewDistanceScale,
+  FLIGHT_SMOOTH_TIME,
+  INTERIOR_FLIGHT_SMOOTH_TIME,
+  INTERIOR_LOOK_SMOOTH_TIME,
+  FREE_ORBIT_LIMITS,
+  INTERIOR_LOOK,
+  applyHotspotLimits,
+  getHotspotCameraPosition
+} from '../utils/cameraFraming.js';
+import { LIGHTING, qualityPreset, presetDpr } from '../utils/renderQuality.js';
+import { attachInteriorLook } from '../utils/interiorLook.js';
+import { createSky } from '../utils/showroomSky.js';
+import { addStudioLights } from '../utils/studioLights.js';
 
-const CAMERA_PRESETS = {
-  hero: { pos: [4.4, 1.55, 4.8], target: [0, 0.58, 0] },
-  profile: { pos: [5.6, 1.1, 0], target: [0, 0.55, 0] },
-  rear: { pos: [-2.6, 1.45, -4.6], target: [0, 0.58, 0] }
-};
+const PROGRESS_DOWNLOADED = 90;
+const PROGRESS_BUILT = 94;
+const PROGRESS_COMPILED = 98;
+const FIRST_FRAME_TIMEOUT_MS = 800;
+// A download that receives nothing for this long is treated as failed.
+const DOWNLOAD_STALL_TIMEOUT_MS = 25000;
 
-const CAR_CONFIGS = {
-  'ferrari-laferrari': {
-    groundOffset: 0,
-    interior: { offset: [0.22, 0.78, -0.02], steeringOffset: [0.02, -0.05, -0.25] }
-  },
-  'mclaren-p1': {
-    groundOffset: -0.16,
-    interior: { offset: [0.34, 0.82, 0.04], steeringOffset: [0.02, 0.01, -0.22] }
-  },
-  'porsche-918': {
-    groundOffset: -0.06,
-    interior: { offset: [0.21, 0.75, -0.04], steeringOffset: [0.02, -0.04, -0.26] }
-  }
-};
+// Resolves once a frame has drawn the model, so its textures have reached the GPU.
+function waitForRenderedFrames() {
+  return new Promise((resolve) => {
+    const timeout = setTimeout(resolve, FIRST_FRAME_TIMEOUT_MS);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        clearTimeout(timeout);
+        resolve();
+      })
+    );
+  });
+}
+
+// How much of the theme colour tints the horizon haze.
+const HORIZON_TINT = 0.05;
+
+// The soft pool of light on the floor under the car: brightness, and how much
+// of the theme colour it picks up.
+const FLOOR_POOL = { intensity: 0.5, tint: 0.2 };
+const floorPoolColor = (theme, out = new THREE.Color()) =>
+  out
+    .set(0xffffff)
+    .lerp(new THREE.Color(theme?.primary || '#a78bfa'), FLOOR_POOL.tint)
+    .multiplyScalar(FLOOR_POOL.intensity);
 
 export default function CanvasScene({
   currentCar,
   cameraPreset,
+  cameraRequest,
   activeHotspot,
   graphicsQuality,
   isAutoRotate,
@@ -37,24 +76,37 @@ export default function CanvasScene({
   onHotspotsProjected,
   onModelLoaded,
   onLoadProgress,
-  onUserInteract
+  onLoadError,
+  loadAttempt,
+  onUserInteract,
+  openParts
 }) {
   const mountRef = useRef(null);
   const currentCarRef = useRef(currentCar);
   const onHotspotsProjectedRef = useRef(onHotspotsProjected);
   const onModelLoadedRef = useRef(onModelLoaded);
   const onLoadProgressRef = useRef(onLoadProgress);
+  const onLoadErrorRef = useRef(onLoadError);
+  const onUserInteractRef = useRef(onUserInteract);
   const cameraPresetRef = useRef(cameraPreset);
   const graphicsQualityRef = useRef(graphicsQuality);
   const currentThemeRef = useRef(currentTheme);
+  const activeHotspotRef = useRef(activeHotspot);
+  const isAutoRotateRef = useRef(isAutoRotate);
+  const openPartsRef = useRef(openParts);
 
   currentCarRef.current = currentCar;
   onHotspotsProjectedRef.current = onHotspotsProjected;
   onModelLoadedRef.current = onModelLoaded;
   onLoadProgressRef.current = onLoadProgress;
+  onLoadErrorRef.current = onLoadError;
+  onUserInteractRef.current = onUserInteract;
   cameraPresetRef.current = cameraPreset;
   graphicsQualityRef.current = graphicsQuality;
   currentThemeRef.current = currentTheme;
+  activeHotspotRef.current = activeHotspot;
+  isAutoRotateRef.current = isAutoRotate;
+  openPartsRef.current = openParts;
 
   const stateRef = useRef({
     scene: null,
@@ -63,248 +115,177 @@ export default function CanvasScene({
     controls: null,
     currentModel: null,
     riggedParts: null,
+    movableParts: null,
+    carVolume: null,
     skyUniforms: null,
     reflector: null,
     floorOverlayMat: null,
     shadowMesh: null,
+    contactShadow: null,
+    shadowDirty: false,
+    floorPool: null,
     keyLight: null,
     fillLight: null,
     hemiLight: null,
-    desiredCamPos: new THREE.Vector3(...CAMERA_PRESETS.hero.pos),
-    desiredTarget: new THREE.Vector3(...CAMERA_PRESETS.hero.target),
-    isTransitioning: false,
+    rig: createCameraRig(),
+    cameraMode: 'free',
+    canInterruptFlight: true,
+    flightSmoothTime: FLIGHT_SMOOTH_TIME,
+    hasInteriorArrived: false,
+    savedOrbitPose: null,
+    lastCameraRequest: cameraRequest,
+    isCameraEffectReady: false,
+    pinOccluder: null,
+    pmremGenerator: null,
+    envTarget: null,
+    envSigma: 0.02,
     interiorAngles: { lon: 0, lat: 0 }
   });
 
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
+    // The same object for the scene's whole life; the cleanup below disposes what it holds.
+    const sceneState = stateRef.current;
 
     const width = container.clientWidth;
     const height = container.clientHeight;
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color(0x07080c);
-    scene.fog = new THREE.FogExp2(0x08090f, 0.028);
+    scene.fog = new THREE.FogExp2(0x08090f, 0.034);
 
-    const camera = new THREE.PerspectiveCamera(40, width / height, 0.05, 120);
-    camera.position.set(...CAMERA_PRESETS.hero.pos);
+    const camera = new THREE.PerspectiveCamera(viewFovFor(width / height, false), width / height, 0.05, 120);
+    camera.position
+      .set(...CAMERA_PRESETS.hero.pos)
+      .sub(new THREE.Vector3(...CAMERA_PRESETS.hero.target))
+      .multiplyScalar(viewDistanceScale(width / height))
+      .add(new THREE.Vector3(...CAMERA_PRESETS.hero.target));
 
-    const isPerf = graphicsQualityRef.current === 'performance';
+    const preset = qualityPreset(graphicsQualityRef.current);
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isPerf,
+      antialias: preset.maxDpr > 1,
       powerPreference: 'high-performance'
     });
     renderer.setSize(width, height);
-    renderer.setPixelRatio(isPerf ? 1 : Math.min(window.devicePixelRatio, 2));
-    renderer.shadowMap.enabled = !isPerf;
+    renderer.setPixelRatio(presetDpr(preset));
+    renderer.shadowMap.enabled = preset.shadows;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = isPerf ? 1.35 : 1.65;
+    renderer.toneMappingExposure = preset.exposure;
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     container.appendChild(renderer.domElement);
 
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    const envTexture = pmremGenerator.fromScene(new RoomEnvironment(), isPerf ? 0.06 : 0.02).texture;
-    scene.environment = envTexture;
+    // A studio of softboxes and strip lights, with accents in the theme colour,
+    // for the car to reflect. Rebuilt when the theme changes.
+    const envSigma = preset.envSigma;
+    stateRef.current.envTarget = createStudioEnvironment(
+      pmremGenerator,
+      currentThemeRef.current?.primary || '#a78bfa',
+      envSigma
+    );
+    stateRef.current.pmremGenerator = pmremGenerator;
+    stateRef.current.envSigma = envSigma;
+    scene.environment = stateRef.current.envTarget.texture;
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = true;
     controls.dampingFactor = 0.05;
-    controls.maxPolarAngle = Math.PI / 2 - 0.012;
-    controls.minDistance = 0.6;
-    controls.maxDistance = 12;
+    controls.autoRotateSpeed = 0.8;
+    Object.assign(controls, FREE_ORBIT_LIMITS);
     controls.target.set(...CAMERA_PRESETS.hero.target);
 
-    const skyGeo = new THREE.SphereGeometry(85, 32, 32);
-    const initialRgb = currentThemeRef.current?.rgb || [0.30, 0.22, 0.52];
-
-    const skyUniforms = {
-      u_time: { value: 0 },
-      u_res: { value: new THREE.Vector2(width * renderer.getPixelRatio(), height * renderer.getPixelRatio()) },
-      u_mouse: { value: new THREE.Vector2(0.5, 0.5) },
-      u_themeColor: { value: new THREE.Vector3(...initialRgb) }
-    };
-
-    const skyMat = new THREE.ShaderMaterial({
-      uniforms: skyUniforms,
-      side: THREE.BackSide,
-      fog: false,
-      vertexShader: `
-        void main(){
-          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: `
-        precision highp float;
-        uniform float u_time;
-        uniform vec2 u_res;
-        uniform vec2 u_mouse;
-        uniform vec3 u_themeColor;
-
-        float hash(float n){ return fract(sin(n) * 43758.5453123); }
-        float hash2(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-
-        float stars(vec2 uv, float density){
-          vec2 cell = floor(uv * density);
-          vec2 sub = fract(uv * density);
-          float h = hash2(cell);
-          float brightness = step(0.972, h);
-          float size = 0.03 + h * 0.045;
-          float d = length(sub - vec2(hash2(cell + 100.0), hash2(cell + 200.0)));
-          float star = brightness * smoothstep(size, 0.0, d);
-          star *= 0.65 + 0.35 * sin(u_time * (1.5 + h * 4.0) + h * 6.28);
-          return star * 2.2;
-        }
-
-        float singleShootingStar(vec2 uv, float t){
-          float localT = t * 0.14;
-          float cycle = fract(localT);
-          float seed = floor(localT);
-          float h1 = hash(seed * 7.31);
-          float h2 = hash(seed * 13.17);
-
-          vec2 start = vec2(0.18 + h1 * 0.65, 0.64 + h2 * 0.28);
-          vec2 dir = normalize(vec2(1.0, -0.45 - h1 * 0.22));
-          float progress = smoothstep(0.0, 0.38, cycle);
-          vec2 pos = start + dir * progress * 0.68;
-
-          vec2 toP = uv - pos;
-          float along = dot(toP, dir);
-          float perp = length(toP - dir * along);
-
-          float trail = smoothstep(0.0, -0.22, along) * smoothstep(-0.34, -0.02, along);
-          float core = smoothstep(0.0032, 0.0, perp) * trail;
-          float glow = smoothstep(0.016, 0.0, perp) * trail * 0.55;
-          float fade = smoothstep(0.0, 0.05, cycle) * smoothstep(0.45, 0.28, cycle);
-          return (core + glow) * fade * 3.2;
-        }
-
-        void main(){
-          vec2 uv = gl_FragCoord.xy / max(u_res, vec2(1.0));
-          float aspect = u_res.x / max(u_res.y, 1.0);
-
-          vec3 skyTop    = vec3(0.02, 0.022, 0.04);
-          vec3 skyMid    = vec3(0.055, 0.058, 0.095) + u_themeColor * 0.2;
-          vec3 skyBottom = vec3(0.045, 0.048, 0.08) + u_themeColor * 0.25;
-
-          float skyGrad = uv.y;
-          vec3 col = mix(skyBottom, skyMid, smoothstep(0.25, 0.65, skyGrad));
-          col = mix(col, skyTop, smoothstep(0.65, 1.0, skyGrad));
-
-          float horizonGlow = exp(-pow((skyGrad - 0.35) * 3.5, 2.0));
-          col += u_themeColor * horizonGlow * 0.52;
-
-          vec2 aspectUv = vec2(uv.x * aspect, uv.y);
-          float starField = stars(aspectUv, 75.0) + stars(aspectUv + 300.0, 120.0) * 0.85;
-          col += vec3(0.95, 0.96, 1.0) * starField;
-
-          float s1 = singleShootingStar(aspectUv, u_time);
-          col += (vec3(0.95, 0.98, 1.0) + u_themeColor * 0.45) * s1;
-
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `
+    const { mesh: skyMesh, uniforms: skyUniforms } = createSky({
+      fogColor: scene.fog.color,
+      themeRgb: currentThemeRef.current?.rgb,
+      width,
+      height,
+      pixelRatio: renderer.getPixelRatio()
     });
-
-    const skyMesh = new THREE.Mesh(skyGeo, skyMat);
     scene.add(skyMesh);
     stateRef.current.skyUniforms = skyUniforms;
 
-    let isMouseDown = false;
-    let mouseX = 0;
-    let mouseY = 0;
-
-    const onMouseDown = (e) => {
-      if (cameraPresetRef.current === 'interior') {
-        isMouseDown = true;
-        mouseX = e.clientX;
-        mouseY = e.clientY;
-      }
-    };
-
-    const onMouseMove = (e) => {
-      if (cameraPresetRef.current === 'interior' && isMouseDown) {
-        const dx = e.clientX - mouseX;
-        const dy = e.clientY - mouseY;
-        mouseX = e.clientX;
-        mouseY = e.clientY;
-
-        const st = stateRef.current;
-        st.interiorAngles.lon -= dx * 0.0022;
-        st.interiorAngles.lat -= dy * 0.0022;
-        st.interiorAngles.lat = Math.max(-0.45, Math.min(0.35, st.interiorAngles.lat));
-      }
-      if (stateRef.current.skyUniforms) {
-        stateRef.current.skyUniforms.u_mouse.value.set(
+    const domEl = renderer.domElement;
+    const detachInteriorLook = attachInteriorLook(domEl, {
+      isActive: () => cameraPresetRef.current === 'interior',
+      angles: () => stateRef.current.interiorAngles,
+      onMove: (e) =>
+        stateRef.current.skyUniforms?.u_mouse.value.set(
           e.clientX / window.innerWidth,
           1.0 - e.clientY / window.innerHeight
-        );
-      }
-    };
-
-    const onMouseUp = () => {
-      isMouseDown = false;
-    };
-
-    const domEl = renderer.domElement;
-    domEl.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
+        )
+    });
 
     const stopTransition = () => {
-      stateRef.current.isTransitioning = false;
-      if (onUserInteract) onUserInteract();
+      stateRef.current.rig.active = false;
+      onUserInteractRef.current?.();
     };
     controls.addEventListener('start', stopTransition);
 
-    const hemiLight = new THREE.HemisphereLight(0xffffff, 0x4b5568, 2.5);
-    hemiLight.position.set(0, 20, 0);
-    scene.add(hemiLight);
-
-    const tLightRgb = currentThemeRef.current?.lightRgb || [1.0, 0.98, 1.05];
-    const keyLight = new THREE.DirectionalLight(new THREE.Color(...tLightRgb), 3.6);
-    keyLight.position.set(6, 12, 7);
-    scene.add(keyLight);
-
-    const themeColorObj = new THREE.Color(currentThemeRef.current?.primary || '#a78bfa');
-    const fillLight = new THREE.DirectionalLight(themeColorObj, 2.4);
-    fillLight.position.set(-8, 6, -5);
-    scene.add(fillLight);
-
-    const frontFill = new THREE.DirectionalLight(0xf8fafc, 1.8);
-    frontFill.position.set(-5, 3.5, 8);
-    scene.add(frontFill);
+    const { hemiLight, keyLight, fillLight } = addStudioLights(scene, currentThemeRef.current);
 
     stateRef.current.keyLight = keyLight;
     stateRef.current.fillLight = fillLight;
     stateRef.current.hemiLight = hemiLight;
 
-    const reflectorGeo = new THREE.PlaneGeometry(240, 240);
+    // The mirror only needs to reach where the fog has made the overlay opaque. A
+    // mirror as large as the overlay meets it at the far horizon, where the depth
+    // buffer can no longer separate the two and the black mirror flickers through.
+    const reflectorGeo = new THREE.CircleGeometry(70, 96);
     const reflector = new Reflector(reflectorGeo, {
       clipBias: 0.003,
-      textureWidth: Math.floor(width * (isPerf ? 0.5 : 1)),
-      textureHeight: Math.floor(height * (isPerf ? 0.5 : 1)),
-      color: 0x383c4d
+      textureWidth: Math.max(1, Math.floor(width * presetDpr(preset) * (preset.reflection || 0.5))),
+      textureHeight: Math.max(1, Math.floor(height * presetDpr(preset) * (preset.reflection || 0.5))),
+      color: 0x383c4d,
+      shader: BlurredReflectorShader
     });
+    enableReflectionMipmaps(reflector);
     reflector.rotation.x = -Math.PI / 2;
     reflector.position.y = 0;
-    reflector.visible = !isPerf;
+    reflector.visible = preset.reflection > 0;
     scene.add(reflector);
     stateRef.current.reflector = reflector;
 
     const floorOverlayGeo = new THREE.PlaneGeometry(240, 240);
     const floorOverlayMat = new THREE.MeshStandardMaterial({
       color: 0x0a0b12,
-      roughness: isPerf ? 0.35 : 0.16,
-      metalness: isPerf ? 0.75 : 0.88,
+      roughness: preset.floor.roughness,
+      metalness: preset.floor.metalness,
       transparent: true,
-      opacity: isPerf ? 1.0 : 0.62,
+      opacity: preset.floor.opacity,
+      envMapIntensity: LIGHTING.floorReflection,
       fog: true
     });
+    // The overlay turns opaque as it fades into fog, hiding the mirror far away so the
+    // distant floor becomes exactly the fog colour and meets the sky without a seam.
+    // The studio lights' own highlights are left off the floor: at grazing angles they
+    // stretch into bright streaks that slide and cut off at the horizon as the camera
+    // moves, and the environment's light panels are left off for the same reason (they
+    // showed as a grey patch sliding across the floor). The
+    // mirror below still carries the car's reflection.
+    const floorPool = { poolColor: { value: floorPoolColor(currentThemeRef.current) } };
+    stateRef.current.floorPool = floorPool;
+    floorOverlayMat.customProgramCacheKey = () => 'showroom-floor';
+    floorOverlayMat.onBeforeCompile = (shader) => {
+      addFloorLightPool(shader, floorPool);
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <lights_fragment_end>',
+        `#include <lights_fragment_end>
+        reflectedLight.directSpecular = vec3(0.0);
+        reflectedLight.indirectSpecular = vec3(0.0);`
+      );
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <fog_fragment>',
+        `#include <fog_fragment>
+        #ifdef USE_FOG
+          gl_FragColor.a = mix(gl_FragColor.a, 1.0, fogFactor);
+        #endif`
+      );
+    };
     const floorOverlay = new THREE.Mesh(floorOverlayGeo, floorOverlayMat);
     floorOverlay.rotation.x = -Math.PI / 2;
-    floorOverlay.position.y = 0.001;
+    floorOverlay.position.y = 0.003;
     scene.add(floorOverlay);
     stateRef.current.floorOverlayMat = floorOverlayMat;
 
@@ -328,9 +309,17 @@ export default function CanvasScene({
     });
     const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
     shadowMesh.rotation.x = -Math.PI / 2;
-    shadowMesh.position.y = 0.003;
+    shadowMesh.position.y = 0.006;
+    shadowMesh.scale.set(1.35, 1.2, 1);
+    shadowMat.opacity = 0.55;
     scene.add(shadowMesh);
     stateRef.current.shadowMesh = shadowMesh;
+
+    // Sharp, shape-true shadow where the tyres and sills meet the floor.
+    const contactShadow = new ContactShadow();
+    contactShadow.group.position.y = 0.008;
+    scene.add(contactShadow.group);
+    stateRef.current.contactShadow = contactShadow;
 
     stateRef.current.scene = scene;
     stateRef.current.camera = camera;
@@ -338,6 +327,10 @@ export default function CanvasScene({
     stateRef.current.controls = controls;
 
     const projVec = new THREE.Vector3();
+    const pinRay = new THREE.Ray();
+    const pinHit = new THREE.Vector3();
+    const interiorHead = new THREE.Vector3();
+    let lastFrameTime = null;
     let reqId;
 
     const animate = (t) => {
@@ -350,64 +343,102 @@ export default function CanvasScene({
         st.skyUniforms.u_time.value = t * 0.001;
       }
 
-      if (curPreset === 'interior') {
+      const rig = st.rig;
+      const dt = lastFrameTime === null ? 0 : Math.min((t - lastFrameTime) / 1000, 0.05);
+      lastFrameTime = t;
+
+      if (st.movableParts) {
+        const moving = Object.values(st.movableParts.groups).some((group) => group.progress !== group.target);
+        st.movableParts.step(dt);
+        if (moving) st.shadowDirty = true;
+      }
+
+      // The cabin is shaded, so exposure opens up gradually in the interior view.
+      const baseExposure = qualityPreset(graphicsQualityRef.current).exposure;
+      const targetExposure = baseExposure * (st.cameraMode === 'interior' ? LIGHTING.interiorExposureBoost : 1);
+      renderer.toneMappingExposure += (targetExposure - renderer.toneMappingExposure) * (1 - Math.exp(-dt * 3));
+
+      const targetFov = viewFovFor(camera.aspect, st.cameraMode === 'interior');
+      if (Math.abs(camera.fov - targetFov) > 0.01) {
+        camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-dt * 4));
+        camera.updateProjectionMatrix();
+      }
+
+      if (st.cameraMode === 'interior') {
         controls.enabled = false;
+        controls.autoRotate = false;
 
-        const carId = activeCarData?.id || 'ferrari-laferrari';
-        const config = CAR_CONFIGS[carId]?.interior || CAR_CONFIGS['ferrari-laferrari'].interior;
+        const carId = activeCarData?.id || 'ferrari-enzo';
+        const config = carConfig(carId).interior;
 
-        let driverHeadPos = new THREE.Vector3(...config.offset);
-        if (st.riggedParts?.steering) {
-          const wp = new THREE.Vector3();
-          st.riggedParts.steering.getWorldPosition(wp);
-          driverHeadPos.set(
-            wp.x + config.steeringOffset[0],
-            wp.y + config.steeringOffset[1],
-            wp.z + config.steeringOffset[2]
-          );
-        }
-
-        camera.position.copy(driverHeadPos);
+        interiorHead.set(...config.head);
 
         const phi = Math.PI / 2 + st.interiorAngles.lat;
         const theta = st.interiorAngles.lon;
-        const lookTarget = new THREE.Vector3(
-          driverHeadPos.x + 100 * Math.sin(phi) * Math.sin(theta),
-          driverHeadPos.y + 100 * Math.cos(phi),
-          driverHeadPos.z + 100 * Math.sin(phi) * Math.cos(theta)
+        rig.desiredPos.copy(interiorHead);
+        rig.desiredTarget.set(
+          interiorHead.x + INTERIOR_LOOK.distance * Math.sin(phi) * Math.sin(theta),
+          interiorHead.y + INTERIOR_LOOK.distance * Math.cos(phi),
+          interiorHead.z + INTERIOR_LOOK.distance * Math.sin(phi) * Math.cos(theta)
         );
-        camera.lookAt(lookTarget);
+
+        const smoothTime = st.hasInteriorArrived ? INTERIOR_LOOK_SMOOTH_TIME : st.flightSmoothTime;
+        if (rig.step(camera, dt, smoothTime)) st.hasInteriorArrived = true;
+        controls.target.copy(rig.target);
+      } else if (rig.active) {
+        controls.enabled = st.canInterruptFlight;
+        controls.autoRotate = false;
+        const arrived = rig.step(camera, dt, st.flightSmoothTime);
+        controls.target.copy(rig.target);
+        if (arrived) {
+          rig.active = false;
+          if (st.cameraMode === 'hotspot') applyHotspotLimits(st);
+        }
       } else {
         controls.enabled = true;
-        if (st.isTransitioning) {
-          camera.position.lerp(st.desiredCamPos, 0.06);
-          controls.target.lerp(st.desiredTarget, 0.06);
-          if (
-            camera.position.distanceTo(st.desiredCamPos) < 0.02 &&
-            controls.target.distanceTo(st.desiredTarget) < 0.02
-          ) {
-            st.isTransitioning = false;
-          }
-        }
+        controls.autoRotate = st.cameraMode === 'free' && isAutoRotateRef.current;
         controls.update();
+        // Zooming or orbiting can't take the camera inside the car.
+        keepCameraOutside(camera, controls.target, st.carVolume);
       }
+
+      camera.updateMatrixWorld();
 
       const emitHotspots = onHotspotsProjectedRef.current;
       if (activeCarData?.hotspots && emitHotspots && mountRef.current && curPreset !== 'interior') {
         const w = mountRef.current.clientWidth;
         const h = mountRef.current.clientHeight;
+        const activeId = activeHotspotRef.current?.id;
         const coords = activeCarData.hotspots.map((spot) => {
-          projVec.set(spot.position[0], spot.position[1], spot.position[2]).project(camera);
+          projVec.set(spot.position[0], spot.position[1], spot.position[2]);
+
+          // Pins on the far side of the car are hidden behind its body.
+          let hiddenByCar = false;
+          if (st.pinOccluder && spot.id !== activeId && !st.pinOccluder.containsPoint(projVec)) {
+            pinRay.origin.copy(camera.position);
+            pinRay.direction.copy(projVec).sub(camera.position);
+            const pinDistance = pinRay.direction.length();
+            pinRay.direction.normalize();
+            const hit = pinRay.intersectBox(st.pinOccluder, pinHit);
+            hiddenByCar = !!hit && hit.distanceTo(camera.position) < pinDistance;
+          }
+
+          projVec.project(camera);
           return {
             ...spot,
             x: ((projVec.x + 1) * w) / 2,
             y: ((-projVec.y + 1) * h) / 2,
-            visible: projVec.z < 1
+            visible: projVec.z < 1 && !hiddenByCar
           };
         });
         emitHotspots(coords);
       } else if (curPreset === 'interior' && emitHotspots) {
         emitHotspots([]);
+      }
+
+      if (st.shadowDirty && st.contactShadow) {
+        st.contactShadow.render(renderer, scene);
+        st.shadowDirty = false;
       }
 
       renderer.render(scene, camera);
@@ -426,7 +457,10 @@ export default function CanvasScene({
         stateRef.current.skyUniforms.u_res.value.set(w * dpr, h * dpr);
       }
       if (stateRef.current.reflector) {
-        stateRef.current.reflector.getRenderTarget().setSize(Math.floor(w * dpr), Math.floor(h * dpr));
+        const share = qualityPreset(graphicsQualityRef.current).reflection || 0.5;
+        stateRef.current.reflector
+          .getRenderTarget()
+          .setSize(Math.max(1, Math.floor(w * dpr * share)), Math.max(1, Math.floor(h * dpr * share)));
       }
     };
     window.addEventListener('resize', handleResize);
@@ -434,15 +468,15 @@ export default function CanvasScene({
     return () => {
       cancelAnimationFrame(reqId);
       window.removeEventListener('resize', handleResize);
-      domEl.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
+      detachInteriorLook();
       controls.removeEventListener('start', stopTransition);
-      if (stateRef.current.currentModel) {
-        disposeModel(stateRef.current.currentModel);
+      if (sceneState.currentModel) {
+        disposeModel(sceneState.currentModel);
       }
       shadowTex.dispose();
-      envTexture.dispose();
+      contactShadow.dispose();
+      sceneState.envTarget?.dispose();
+      sceneState.envTarget = null;
       pmremGenerator.dispose();
       renderer.dispose();
       if (container && renderer.domElement.parentNode === container) {
@@ -461,8 +495,15 @@ export default function CanvasScene({
     if (st.keyLight) {
       st.keyLight.color.set(new THREE.Color(...currentTheme.lightRgb));
     }
+    if (st.floorPool) floorPoolColor(currentTheme, st.floorPool.poolColor.value);
+    if (st.pmremGenerator && st.envTarget && st.scene) {
+      const previous = st.envTarget;
+      st.envTarget = createStudioEnvironment(st.pmremGenerator, currentTheme.primary, st.envSigma);
+      st.scene.environment = st.envTarget.texture;
+      previous.dispose();
+    }
     if (st.scene?.fog) {
-      const fogBase = new THREE.Color(0x07080c).lerp(new THREE.Color(currentTheme.primary), 0.14);
+      const fogBase = new THREE.Color(0x07080c).lerp(new THREE.Color(currentTheme.primary), HORIZON_TINT);
       st.scene.fog.color.copy(fogBase);
     }
   }, [currentTheme]);
@@ -470,11 +511,10 @@ export default function CanvasScene({
   useEffect(() => {
     const st = stateRef.current;
     if (!st.renderer || !mountRef.current) return;
-    const isPerf = graphicsQuality === 'performance';
+    const preset = qualityPreset(graphicsQuality);
 
-    const dpr = isPerf ? 1 : Math.min(window.devicePixelRatio, 2);
+    const dpr = presetDpr(preset);
     st.renderer.setPixelRatio(dpr);
-    st.renderer.toneMappingExposure = isPerf ? 1.35 : 1.65;
 
     const w = mountRef.current.clientWidth;
     const h = mountRef.current.clientHeight;
@@ -483,18 +523,50 @@ export default function CanvasScene({
     }
 
     if (st.reflector) {
-      st.reflector.visible = !isPerf;
-      if (!isPerf) {
-        st.reflector.getRenderTarget().setSize(Math.floor(w * dpr), Math.floor(h * dpr));
+      st.reflector.visible = preset.reflection > 0;
+      if (preset.reflection > 0) {
+        st.reflector
+          .getRenderTarget()
+          .setSize(
+            Math.max(1, Math.floor(w * dpr * preset.reflection)),
+            Math.max(1, Math.floor(h * dpr * preset.reflection))
+          );
       }
     }
 
     if (st.floorOverlayMat) {
-      st.floorOverlayMat.opacity = isPerf ? 1.0 : 0.62;
-      st.floorOverlayMat.roughness = isPerf ? 0.35 : 0.16;
+      Object.assign(st.floorOverlayMat, preset.floor);
       st.floorOverlayMat.needsUpdate = true;
     }
+
+    // Shadow maps change the shaders, so every material recompiles when they toggle.
+    if (st.renderer.shadowMap.enabled !== preset.shadows) {
+      st.renderer.shadowMap.enabled = preset.shadows;
+      st.scene?.traverse((obj) => {
+        const materials = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+        materials.forEach((m) => (m.needsUpdate = true));
+      });
+    }
+
+    // Softer reflections hide the coarser map; rebuild the studio when that changes.
+    if (st.pmremGenerator && st.envSigma !== preset.envSigma) {
+      st.envSigma = preset.envSigma;
+      const previous = st.envTarget;
+      st.envTarget = createStudioEnvironment(
+        st.pmremGenerator,
+        currentThemeRef.current?.primary || '#a78bfa',
+        preset.envSigma
+      );
+      st.scene.environment = st.envTarget.texture;
+      previous?.dispose();
+    }
   }, [graphicsQuality]);
+
+  useEffect(() => {
+    const movable = stateRef.current.movableParts;
+    if (!movable) return;
+    Object.entries(openParts || {}).forEach(([group, open]) => movable.set(group, open));
+  }, [openParts]);
 
   useEffect(() => {
     if (!currentCar?.modelPath || !stateRef.current.scene) return;
@@ -505,94 +577,185 @@ export default function CanvasScene({
       disposeModel(stateRef.current.currentModel);
       stateRef.current.currentModel = null;
       stateRef.current.riggedParts = null;
+      stateRef.current.movableParts = null;
+      stateRef.current.carVolume = null;
+      stateRef.current.pinOccluder = null;
+      stateRef.current.shadowDirty = true;
     }
 
     let cancelled = false;
-    const loader = new GLTFLoader();
-    loader.load(
-      currentCar.modelPath,
-      (gltf) => {
-        if (cancelled) {
-          disposeModel(gltf.scene);
-          return;
-        }
-        const model = gltf.scene;
-        const rigged = inspectAndRigModel(model);
+    const abort = new AbortController();
+    const reportProgress = (pct, stage) => {
+      if (!cancelled && onLoadProgressRef.current) onLoadProgressRef.current(pct, stage);
+    };
 
-        const carId = currentCar.id || 'ferrari-laferrari';
-        const config = CAR_CONFIGS[carId] || CAR_CONFIGS['ferrari-laferrari'];
-        model.position.y += config.groundOffset;
+    let stallTimer = null;
+    let stalled = false;
+    const resetStallTimer = () => {
+      clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        abort.abort();
+      }, DOWNLOAD_STALL_TIMEOUT_MS);
+    };
 
-        model.traverse((child) => {
-          if (child.isMesh && child.material) {
-            child.material.envMapIntensity = 2.2;
-            child.material.needsUpdate = true;
+    const loadModel = async () => {
+      let lastPct = -1;
+      reportProgress(0, 'Downloading');
+      resetStallTimer();
+      const download = await downloadModel(
+        currentCar.modelPath,
+        (fraction) => {
+          resetStallTimer();
+          const pct = Math.floor(fraction * PROGRESS_DOWNLOADED);
+          if (pct !== lastPct) {
+            lastPct = pct;
+            reportProgress(pct, 'Downloading');
           }
-        });
+        },
+        abort.signal
+      );
+      clearTimeout(stallTimer);
+      reportProgress(PROGRESS_DOWNLOADED, 'Preparing');
 
-        scene.add(model);
-        stateRef.current.currentModel = model;
-        stateRef.current.riggedParts = rigged;
-        if (onLoadProgressRef.current) onLoadProgressRef.current(100);
-        if (onModelLoadedRef.current) onModelLoadedRef.current(rigged);
-      },
-      (xhr) => {
-        if (cancelled) return;
-        if (xhr.lengthComputable && onLoadProgressRef.current) {
-          const pct = Math.min(95, Math.round((xhr.loaded / xhr.total) * 95));
-          onLoadProgressRef.current(pct);
-        }
-      },
-      (err) => {
-        console.error('GLTF Load Error:', err);
-        if (!cancelled && onModelLoadedRef.current) onModelLoadedRef.current(null);
+      let gltf;
+      try {
+        const manager = new THREE.LoadingManager();
+        manager.setURLModifier((url) => download.blobUrls.get(url) ?? url);
+        gltf = await new GLTFLoader(manager).parseAsync(download.gltfText, download.basePath);
+      } finally {
+        download.dispose();
       }
-    );
+
+      const model = gltf.scene;
+      if (cancelled) {
+        disposeModel(model);
+        return;
+      }
+      reportProgress(PROGRESS_BUILT, 'Preparing');
+
+      const rigged = inspectAndRigModel(model);
+      const carId = currentCar.id || 'ferrari-enzo';
+      applyPaintFinish(model, carId);
+      const config = carConfig(carId);
+      model.position.y += config.groundOffset;
+      const movable = buildMovableParts(model, carId);
+
+      const body = new THREE.Box3().setFromObject(model);
+      const bodySize = body.getSize(new THREE.Vector3());
+      const occluder = new THREE.Box3(
+        new THREE.Vector3(-bodySize.z * 0.165, bodySize.z * 0.015, -bodySize.z * 0.43),
+        new THREE.Vector3(bodySize.z * 0.165, bodySize.z * 0.17, bodySize.z * 0.43)
+      );
+
+      const st = stateRef.current;
+      await st.renderer.compileAsync(model, st.camera, scene);
+      if (cancelled) {
+        disposeModel(model);
+        return;
+      }
+      reportProgress(PROGRESS_COMPILED, 'Preparing');
+
+      scene.add(model);
+      st.currentModel = model;
+      st.riggedParts = rigged;
+      st.movableParts = movable;
+      // Built with every part closed; moving parts are tracked in their own frames.
+      st.carVolume = buildCarVolume(model);
+      st.contactShadow.addCaster(model);
+      st.shadowDirty = true;
+      Object.entries(openPartsRef.current || {}).forEach(([group, open]) => movable.set(group, open));
+      st.pinOccluder = occluder;
+
+      await waitForRenderedFrames();
+      if (cancelled) return;
+      reportProgress(100, 'Preparing');
+      if (onModelLoadedRef.current) onModelLoadedRef.current(rigged);
+    };
+
+    loadModel().catch((err) => {
+      clearTimeout(stallTimer);
+      if (cancelled) return;
+      console.error('GLTF Load Error:', err);
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      const reason = stalled ? 'stalled' : offline ? 'offline' : 'failed';
+      if (onLoadErrorRef.current) onLoadErrorRef.current(reason);
+    });
 
     return () => {
       cancelled = true;
+      clearTimeout(stallTimer);
+      abort.abort();
     };
-  }, [currentCar]);
-
-  useEffect(() => {
-    if (stateRef.current.controls) {
-      stateRef.current.controls.autoRotate = isAutoRotate;
-      stateRef.current.controls.autoRotateSpeed = 0.8;
-    }
-  }, [isAutoRotate]);
+  }, [currentCar, loadAttempt]);
 
   useEffect(() => {
     const st = stateRef.current;
-    if (!st.camera || !st.controls) return;
+    const { camera, controls, rig } = st;
+    if (!camera || !controls) return;
 
-    if (cameraPreset === 'interior') {
-      st.interiorAngles = { lon: 0, lat: 0 };
+    const wasPresetRequested = st.lastCameraRequest !== cameraRequest;
+    st.lastCameraRequest = cameraRequest;
+
+    // The camera already starts at the hero pose on first mount.
+    if (!st.isCameraEffectReady) {
+      st.isCameraEffectReady = true;
       return;
     }
 
-    const preset = CAMERA_PRESETS[cameraPreset] || CAMERA_PRESETS.hero;
-    st.desiredCamPos.set(...preset.pos);
-    st.desiredTarget.set(...preset.target);
-    st.isTransitioning = true;
-  }, [cameraPreset]);
+    const previousMode = st.cameraMode;
+    const nextMode = cameraPreset === 'interior' ? 'interior' : activeHotspot ? 'hotspot' : 'free';
 
-  useEffect(() => {
-    const st = stateRef.current;
-    if (!activeHotspot) {
-      if (cameraPresetRef.current && cameraPresetRef.current !== 'interior') {
-        const preset = CAMERA_PRESETS[cameraPresetRef.current] || CAMERA_PRESETS.hero;
-        st.desiredCamPos.set(...preset.pos);
-        st.desiredTarget.set(...preset.target);
-        st.isTransitioning = true;
-      }
+    if (previousMode === 'free' && nextMode !== 'free') {
+      st.savedOrbitPose = {
+        pos: (rig.active ? rig.desiredPos : camera.position).clone(),
+        target: (rig.active ? rig.desiredTarget : controls.target).clone()
+      };
+    }
+
+    if (!rig.active) flushOrbitInertia(controls, camera);
+    rig.begin(camera, controls.target);
+    st.cameraMode = nextMode;
+    st.flightSmoothTime =
+      previousMode === 'interior' || nextMode === 'interior' ? INTERIOR_FLIGHT_SMOOTH_TIME : FLIGHT_SMOOTH_TIME;
+
+    if (nextMode === 'interior') {
+      // On tall phone screens the control bars cover the lower part of the view,
+      // so the driver glances a little down to keep the wheel and dials in sight.
+      st.interiorAngles = { lon: 0, lat: camera.aspect < 1 ? INTERIOR_LOOK.portraitLat : 0 };
+      st.hasInteriorArrived = false;
+      st.canInterruptFlight = false;
       return;
     }
-    const [hx, hy, hz] = activeHotspot.position;
-    st.desiredTarget.set(hx, hy, hz);
-    const dir = new THREE.Vector3(hx || 0.4, 0.6, hz || 0.8).normalize();
-    st.desiredCamPos.set(hx + dir.x * 2.4, hy + 0.85, hz + dir.z * 2.4);
-    st.isTransitioning = true;
-  }, [activeHotspot]);
+
+    if (nextMode === 'hotspot') {
+      st.canInterruptFlight = false;
+      getHotspotCameraPosition(activeHotspot, rig.desiredPos);
+      rig.desiredTarget.set(...activeHotspot.position);
+      rig.desiredPos
+        .sub(rig.desiredTarget)
+        .multiplyScalar(Math.min(viewDistanceScale(camera.aspect), 1.6))
+        .add(rig.desiredTarget);
+      return;
+    }
+
+    const fit = viewDistanceScale(camera.aspect);
+    Object.assign(controls, FREE_ORBIT_LIMITS, { maxDistance: FREE_ORBIT_LIMITS.maxDistance * fit });
+    st.canInterruptFlight = previousMode !== 'interior';
+    if (st.savedOrbitPose && !wasPresetRequested) {
+      rig.desiredPos.copy(st.savedOrbitPose.pos);
+      rig.desiredTarget.copy(st.savedOrbitPose.target);
+    } else {
+      const preset = CAMERA_PRESETS[cameraPreset] || CAMERA_PRESETS.hero;
+      rig.desiredTarget.set(...preset.target);
+      rig.desiredPos
+        .set(...preset.pos)
+        .sub(rig.desiredTarget)
+        .multiplyScalar(fit)
+        .add(rig.desiredTarget);
+    }
+    st.savedOrbitPose = null;
+  }, [cameraPreset, cameraRequest, activeHotspot]);
 
   return <div ref={mountRef} className="w-full h-full relative cursor-grab active:cursor-grabbing" />;
 }

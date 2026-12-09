@@ -1,5 +1,3 @@
-import React from 'react';
-
 export default function HotspotOverlay({ hotspots, activeHotspot, onSelectHotspot }) {
   if (!hotspots || hotspots.length === 0) return null;
 
@@ -8,6 +6,9 @@ export default function HotspotOverlay({ hotspots, activeHotspot, onSelectHotspo
       {hotspots.map((h) => {
         if (!h.visible) return null;
         const isActive = activeHotspot?.id === h.id;
+        // The card opens to whichever side of the pin has room, and stays clear
+        // of the screen edges on phones.
+        const opensLeft = typeof window !== 'undefined' && h.x > window.innerWidth - 270;
 
         return (
           <div
@@ -22,37 +23,35 @@ export default function HotspotOverlay({ hotspots, activeHotspot, onSelectHotspo
             >
               <span
                 className={`absolute w-full h-full rounded-full transition-all duration-500 ${
-                  isActive
-                    ? 'bg-white/25 scale-125'
-                    : 'bg-white/10 group-hover:bg-white/20 animate-ping'
+                  isActive ? 'bg-white/25 scale-125' : 'bg-white/10 group-hover:bg-white/20 animate-ping'
                 }`}
               />
               <span
                 className={`relative w-2.5 h-2.5 rounded-full border transition-all ${
-                  isActive
-                    ? 'bg-white border-white scale-110'
-                    : 'bg-black/80 border-white/80 group-hover:bg-white'
+                  isActive ? 'bg-white border-white scale-110' : 'bg-black/80 border-white/80 group-hover:bg-white'
                 }`}
               />
             </button>
 
             {isActive && (
-              <div className="absolute left-9 -top-4 bg-black/90 border border-white/20 backdrop-blur-2xl p-3.5 rounded-xl shadow-2xl w-56 text-left pointer-events-auto">
+              <div
+                style={{ transformOrigin: opensLeft ? 'right top' : 'left top' }}
+                className={`animate-pop-in absolute ${opensLeft ? 'right-9' : 'left-9'} -top-4 bg-neutral-950/90 border border-white/15 backdrop-blur-2xl p-4 rounded-xl shadow-2xl w-60 max-w-[calc(100vw-5rem)] text-left pointer-events-auto`}
+              >
                 <div className="flex items-center justify-between">
-                  <span className="text-[9px] text-neutral-400 font-mono uppercase tracking-[0.2em]">
+                  <span className="text-[9px] text-neutral-500 font-medium uppercase tracking-[0.22em]">
                     Specification
                   </span>
                   <button
                     onClick={() => onSelectHotspot(null)}
-                    className="text-[10px] font-mono text-neutral-400 hover:text-white px-1.5 py-0.5 rounded hover:bg-white/10 transition-colors"
+                    aria-label="Close"
+                    className="text-[11px] text-neutral-400 hover:text-white w-6 h-6 -mr-1.5 flex items-center justify-center rounded-full hover:bg-white/10 transition-colors"
                   >
                     ✕
                   </button>
                 </div>
-                <h5 className="text-xs font-medium text-white mt-1">{h.label}</h5>
-                <p className="text-[11px] text-neutral-400 mt-1.5 leading-relaxed font-light">
-                  {h.detail}
-                </p>
+                <h5 className="text-sm font-semibold tracking-tight text-white mt-1">{h.label}</h5>
+                <p className="text-xs text-neutral-400 mt-2 leading-relaxed">{h.detail}</p>
               </div>
             )}
           </div>

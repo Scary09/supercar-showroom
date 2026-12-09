@@ -29,7 +29,7 @@ export function inspectAndRigModel(model) {
       child.castShadow = true;
       child.receiveShadow = true;
       if (child.material) {
-        child.material.envMapIntensity = 1.15;
+        child.material.envMapIntensity = 1;
         child.material.needsUpdate = true;
       }
     }
@@ -41,6 +41,41 @@ export function inspectAndRigModel(model) {
   });
 
   return parts;
+}
+
+// Body paint that the model ships with poorly. The Enzo's comes as a pale
+// salmon set fully metallic at medium roughness, so it reflects a grey haze
+// over everything; this gives it Rosso Corsa as a proper car paint: a coloured
+// base coat under a glossy clear coat that carries the studio reflections.
+const PAINT_FINISHES = {
+  'ferrari-enzo': {
+    material: /Paint_Material/,
+    color: '#b3060a',
+    metalness: 0.25,
+    roughness: 0.38,
+    clearcoat: 1,
+    clearcoatRoughness: 0.03
+  }
+};
+
+export function applyPaintFinish(model, carId) {
+  const finish = PAINT_FINISHES[carId];
+  if (!finish) return;
+  model.traverse((child) => {
+    if (!child.isMesh) return;
+    const materials = Array.isArray(child.material) ? child.material : [child.material];
+    materials.forEach((mat) => {
+      if (!mat || !finish.material.test(mat.name || '')) return;
+      mat.color.set(finish.color);
+      mat.metalness = finish.metalness;
+      mat.roughness = finish.roughness;
+      if ('clearcoat' in mat) {
+        mat.clearcoat = finish.clearcoat;
+        mat.clearcoatRoughness = finish.clearcoatRoughness;
+      }
+      mat.needsUpdate = true;
+    });
+  });
 }
 
 export function disposeModel(model) {

@@ -1,9 +1,10 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import ThemePicker from './ThemePicker.jsx';
 
 const BOOK_STYLES = [
   {
     kicker: 'Volume · I',
-    subtitle: 'HY-KERS V12 Flagship',
+    subtitle: 'F1-Derived V12 Flagship',
     footer: 'Aero · Powertrain · Telemetry',
     x: '23.5%',
     y: '41%',
@@ -39,11 +40,51 @@ const BOOK_STYLES = [
   }
 ];
 
-export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExiting }) {
+// On phones the volumes stack in a staggered column, large enough to read,
+// instead of fanning out side by side.
+const COMPACT_BOOK_LAYOUT = [
+  { x: '32%', y: '22%', w: '44vw', r: -5, yaw: -6, zIndex: 1 },
+  { x: '68%', y: '41%', w: '44vw', r: 4, yaw: 5, zIndex: 2 },
+  { x: '32%', y: '60%', w: '44vw', r: -3, yaw: -4, zIndex: 3 }
+];
+// Phones held sideways: the fan stays, sized to the height so cards fit.
+const SHORT_BOOK_LAYOUT = [
+  { y: '27%', w: 'min(24vw, 42vh)' },
+  { y: '23%', w: 'min(26vw, 45vh)' },
+  { y: '28%', w: 'min(24vw, 42vh)' }
+];
+const COMPACT_QUERY = '(max-width: 640px)';
+const SHORT_QUERY = '(max-height: 520px) and (min-width: 641px)';
+
+function useMediaQuery(media) {
+  const [matches, setMatches] = useState(() => typeof window !== 'undefined' && window.matchMedia(media).matches);
+  useEffect(() => {
+    const query = window.matchMedia(media);
+    const onChange = () => setMatches(query.matches);
+    onChange();
+    query.addEventListener('change', onChange);
+    return () => query.removeEventListener('change', onChange);
+  }, [media]);
+  return matches;
+}
+
+function layoutFor(index, isCompact, isShort) {
+  const base = BOOK_STYLES[index] || BOOK_STYLES[0];
+  if (isCompact) return { ...base, ...COMPACT_BOOK_LAYOUT[index] };
+  if (isShort) return { ...base, ...SHORT_BOOK_LAYOUT[index] };
+  return base;
+}
+
+export default function LandingMenu({ cars, currentTheme, themeKey, onSelectTheme, onEnterShowroom, isExiting }) {
   const [hoveredIdx, setHoveredIdx] = useState(null);
   const [openingIdx, setOpeningIdx] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [entered, setEntered] = useState(false);
+  const isCompact = useMediaQuery(COMPACT_QUERY);
+  const isShort = useMediaQuery(SHORT_QUERY);
+  const layoutRef = useRef({ isCompact, isShort });
+  layoutRef.current = { isCompact, isShort };
+  const bookStyle = (index) => layoutFor(index, isCompact, isShort);
 
   const stageRef = useRef(null);
   const heroRef = useRef(null);
@@ -52,8 +93,10 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
   hoveredIdxRef.current = hoveredIdx;
 
   useEffect(() => {
-    const timer = requestAnimationFrame(() => setEntered(true));
-    return () => cancelAnimationFrame(timer);
+    // A timeout rather than requestAnimationFrame, so the entrance still runs
+    // when the page first loads in a background tab.
+    const timer = setTimeout(() => setEntered(true), 30);
+    return () => clearTimeout(timer);
   }, []);
 
   useEffect(() => {
@@ -75,7 +118,7 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
 
       cardRefs.current.forEach((el, idx) => {
         if (!el) return;
-        const cfg = BOOK_STYLES[idx] || BOOK_STYLES[0];
+        const cfg = layoutFor(idx, layoutRef.current.isCompact, layoutRef.current.isShort);
         const depth = idx === 1 ? 1.15 : 0.7;
         const isHovered = hoveredIdxRef.current === idx;
 
@@ -156,7 +199,7 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
           transform: entered ? 'translateY(0)' : 'translateY(-16px)',
           transition: 'opacity 700ms cubic-bezier(0.16, 1, 0.3, 1), transform 700ms cubic-bezier(0.16, 1, 0.3, 1)'
         }}
-        className="fixed top-0 left-0 z-50 flex items-center justify-between w-full px-8 md:px-12 py-7 pointer-events-none"
+        className="fixed top-0 left-0 z-50 flex items-center justify-between gap-3 w-full px-4 sm:px-8 md:px-12 py-5 sm:py-7 short:py-3 pointer-events-none"
       >
         <div className="flex items-center gap-3.5 pointer-events-auto">
           <span
@@ -166,31 +209,34 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
               boxShadow: `0 0 14px ${currentTheme.primary}`
             }}
           />
-          <span className="text-xs font-mono uppercase tracking-[0.28em] text-neutral-300">
-            Atelier Field Manuals
+          <span className="text-xs font-mono uppercase tracking-[0.28em] text-neutral-300 whitespace-nowrap">
+            Atelier<span className="hidden sm:inline"> Field Manuals</span>
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setMenuOpen((v) => !v)}
-          aria-label={menuOpen ? 'Close index' : 'Open index'}
-          className="pointer-events-auto group flex items-center gap-2 px-5 py-2.5 rounded-full border border-white/15 bg-black/40 backdrop-blur-xl text-neutral-200 hover:text-white hover:border-white/35 transition-all duration-300 shadow-xl"
-        >
-          <span className="text-[11px] font-mono uppercase tracking-[0.2em]">Index</span>
-          <span className="relative w-3.5 h-2.5 block">
-            <span
-              className={`absolute left-0 w-3.5 h-[1.5px] rounded-full bg-current transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                menuOpen ? 'top-[4.5px] rotate-45' : 'top-[1px]'
-              }`}
-            />
-            <span
-              className={`absolute left-0 w-3.5 h-[1.5px] rounded-full bg-current transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-                menuOpen ? 'top-[4.5px] -rotate-45' : 'top-[7px]'
-              }`}
-            />
-          </span>
-        </button>
+        <div className="flex items-center gap-3 pointer-events-auto">
+          <ThemePicker themeKey={themeKey} onSelectTheme={onSelectTheme} />
+          <button
+            type="button"
+            onClick={() => setMenuOpen((v) => !v)}
+            aria-label={menuOpen ? 'Close index' : 'Open index'}
+            className="pointer-events-auto group flex items-center gap-2 px-3.5 sm:px-5 py-2.5 rounded-full border border-white/15 bg-black/40 backdrop-blur-xl text-neutral-200 hover:text-white hover:border-white/35 transition-all duration-300 shadow-xl"
+          >
+            <span className="hidden sm:inline text-[11px] font-mono uppercase tracking-[0.2em]">Index</span>
+            <span className="relative w-3.5 h-2.5 block">
+              <span
+                className={`absolute left-0 w-3.5 h-[1.5px] rounded-full bg-current transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                  menuOpen ? 'top-[4.5px] rotate-45' : 'top-[1px]'
+                }`}
+              />
+              <span
+                className={`absolute left-0 w-3.5 h-[1.5px] rounded-full bg-current transition-all duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                  menuOpen ? 'top-[4.5px] -rotate-45' : 'top-[7px]'
+                }`}
+              />
+            </span>
+          </button>
+        </div>
       </header>
 
       <div
@@ -202,21 +248,18 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
             opacity: entered ? 1 : 0,
             filter: entered ? 'blur(0px)' : 'blur(18px)',
             transform: entered ? 'scale(1)' : 'scale(0.92)',
-            transition: 'opacity 1000ms cubic-bezier(0.16, 1, 0.3, 1), filter 1000ms ease, transform 1000ms cubic-bezier(0.16, 1, 0.3, 1)'
+            transition:
+              'opacity 1000ms cubic-bezier(0.16, 1, 0.3, 1), filter 1000ms ease, transform 1000ms cubic-bezier(0.16, 1, 0.3, 1)'
           }}
-          className="m-0 text-[clamp(110px,18vw,270px)] italic font-light tracking-[-0.07em] leading-[0.82] whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-b from-white/25 via-white/[0.08] to-transparent"
+          className="m-0 text-[clamp(64px,18vw,270px)] short:text-[28vh] italic font-light tracking-[-0.07em] leading-[0.82] whitespace-nowrap text-transparent bg-clip-text bg-gradient-to-b from-white/25 via-white/[0.08] to-transparent"
         >
           Hypercars
         </h1>
       </div>
 
-      <section
-        aria-label="Hypercar volumes"
-        style={{ perspective: '1600px' }}
-        className="absolute inset-0 z-[5]"
-      >
+      <section aria-label="Hypercar volumes" style={{ perspective: '1600px' }} className="absolute inset-0 z-[5]">
         {cars.slice(0, 3).map((car, index) => {
-          const cfg = BOOK_STYLES[index] || BOOK_STYLES[0];
+          const cfg = bookStyle(index);
           const isHovered = hoveredIdx === index;
           const isOpening = openingIdx === index;
           const isOtherDimmed = hoveredIdx !== null && !isHovered;
@@ -244,11 +287,7 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
               <span
                 style={{
                   transformStyle: 'preserve-3d',
-                  transform: isOpening
-                    ? 'scale(1.12)'
-                    : isHovered
-                    ? 'scale(1.04)'
-                    : 'scale(1)',
+                  transform: isOpening ? 'scale(1.12)' : isHovered ? 'scale(1.04)' : 'scale(1)',
                   transition: 'transform 600ms cubic-bezier(0.16, 1, 0.3, 1)'
                 }}
                 className="relative block w-full h-full"
@@ -323,7 +362,7 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
                         {car.specs.hp} · {car.specs.zeroSixty}
                       </span>
                     </span>
-                    <span className="self-end pt-[4%] border-t border-white/10 text-[clamp(7px,0.62vw,9px)] font-mono tracking-[0.2em] uppercase text-neutral-400">
+                    <span className="self-end pt-[4%] border-t border-white/10 text-[clamp(8px,0.62vw,9px)] font-mono tracking-[0.2em] uppercase text-neutral-400">
                       {cfg.footer}
                     </span>
                   </span>
@@ -333,9 +372,7 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
                   style={{
                     backgroundColor: currentTheme.primary,
                     boxShadow: `0 10px 28px ${currentTheme.glow}`,
-                    transform: isHovered
-                      ? 'translate(-50%, -50%) scale(1)'
-                      : 'translate(-50%, -50%) scale(0.75)',
+                    transform: isHovered ? 'translate(-50%, -50%) scale(1)' : 'translate(-50%, -50%) scale(0.75)',
                     opacity: isHovered ? 1 : 0,
                     transition: 'opacity 260ms ease, transform 420ms cubic-bezier(0.16, 1, 0.3, 1)'
                   }}
@@ -355,9 +392,9 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
           transform: entered ? 'translate(-50%, 0)' : 'translate(-50%, 14px)',
           transition: 'opacity 800ms ease 400ms, transform 800ms cubic-bezier(0.16, 1, 0.3, 1) 400ms'
         }}
-        className="fixed bottom-8 left-1/2 -translate-x-1/2 z-20 text-[10px] font-mono uppercase tracking-[0.28em] text-neutral-400 pointer-events-none"
+        className="fixed bottom-6 sm:bottom-8 short:bottom-3 left-1/2 -translate-x-1/2 z-20 text-[10px] font-mono uppercase tracking-[0.2em] sm:tracking-[0.28em] text-neutral-400 whitespace-nowrap pointer-events-none"
       >
-        Select a Volume to Enter Showroom
+        Choose a volume to enter the showroom
       </div>
 
       <nav
@@ -384,10 +421,7 @@ export default function LandingMenu({ cars, currentTheme, onEnterShowroom, isExi
                 }}
                 className="group flex items-baseline gap-4 text-neutral-300 hover:text-white transition-colors"
               >
-                <span
-                  style={{ color: currentTheme.primary }}
-                  className="text-xs font-mono tracking-widest uppercase"
-                >
+                <span style={{ color: currentTheme.primary }} className="text-xs font-mono tracking-widest uppercase">
                   0{idx + 1}
                 </span>
                 <span className="text-[clamp(36px,5.5vw,76px)] italic font-light tracking-[-0.04em] leading-tight">
